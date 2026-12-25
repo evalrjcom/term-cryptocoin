@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 import time
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -62,9 +63,15 @@ def fetch_candles(symbol, days, key):
         headers={"Accept": "application/json", "User-Agent": "term-cryptocoin/1.0"},
     )
     if key:
-        request.add_header("x-cg-demo-api-key", key)
+        # A redirect must not forward the API key to another host.
+        request.add_unredirected_header("x-cg-demo-api-key", key)
     with urlopen(request, timeout=10) as response:
-        return parse_candles(json.load(response))
+        # Keep error pages and oversized responses out of the JSON parser.
+        maximum_bytes = 1024 * 1024
+        payload = response.read(maximum_bytes + 1)
+        if len(payload) > maximum_bytes:
+            raise ValueError("CoinGecko response exceeds 1 MiB")
+        return parse_candles(json.loads(payload))
 
 
 def draw_chart(symbol, days, candles, width, color):
@@ -83,11 +90,13 @@ def draw_chart(symbol, days, candles, width, color):
     for column, candle in enumerate(candles):
         rising = candle.close > candle.opening
         direction = "=" if candle.close == candle.opening else ("+" if rising else "-")
+        wick = "|"
         if color and direction != "=":
             shade = 32 if rising else 31
             direction = f"\033[{shade}m{direction}\033[0m"
+            wick = f"\033[{shade}m|\033[0m"
         for y in range(row(candle.high), row(candle.low) + 1):
-            chart[y][column] = "|"
+            chart[y][column] = wick
         first, last = sorted((row(candle.opening), row(candle.close)))
         for y in range(first, last + 1):
             chart[y][column] = direction
@@ -100,7 +109,7 @@ def draw_chart(symbol, days, candles, width, color):
     )
     lines = [heading, f"{latest.timestamp:%Y-%m-%d %H:%M UTC} close  {ohlc}"]
     for y, cells in enumerate(chart):
-        value = maximum - span * y / (height - 1)
+        value = maximum - span * (y / (height - 1))
         lines.append(f"{value:>14.8g} |{''.join(cells)}")
     lines.append(f"{candles[0].timestamp:%m-%d %H:%M} to {latest.timestamp:%m-%d %H:%M} UTC")
     return "\n".join(lines)
@@ -128,7 +137,7 @@ def main():
     parser.add_argument("--refresh", type=int, default=120,
                         help="seconds between watch refreshes (minimum 60, default 120)")
     parser.add_argument("--no-color", action="store_true", help="disable ANSI colors")
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args()
     symbols = list(dict.fromkeys(args.coins or COINS))
     for symbol in symbols:
         if symbol not in COINS:
@@ -154,13 +163,15 @@ def main():
             else:
                 try:
                     cache[symbol] = fetch_candles(symbol, args.days, key)
-                except (OSError, ValueError, OverflowError) as error:
+                except (OSError, ValueError, OverflowError, HTTPException) as error:
                     error_message = describe_error(error)
                     rate_limited = isinstance(error, HTTPError) and error.code == 429
             if error_message:
                 failed = True
                 status = "showing last successful fetch" if symbol in cache else "no candles"
-                sections.append(f"{symbol}: {error_message} ({status})")
+                # Strip terminal controls from network diagnostics.
+                message = "".join(char if char.isprintable() else " " for char in error_message)
+                sections.append(f"{symbol}: {message[:180]} ({status})")
             if symbol in cache:
                 sections.append(draw_chart(symbol, args.days, cache[symbol], width, color))
 

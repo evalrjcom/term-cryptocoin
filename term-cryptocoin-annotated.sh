@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Study copy of term-cryptocoin.sh. Run with Bash, curl, and jq.
+# Study snapshot of term-cryptocoin.sh at commit 19ed4f5.
+# Run with Bash, curl, and jq. Use term-cryptocoin.sh for the live dashboard.
 # Each numbered comment references the original source line. Continued commands
 # are explained as groups so annotations never interrupt shell continuation.
 #
