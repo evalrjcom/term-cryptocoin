@@ -1,293 +1,399 @@
 #!/usr/bin/env bash
-# Study snapshot of term-cryptocoin.sh at commit 19ed4f5.
-# Run with Bash, curl, and jq. Use term-cryptocoin.sh for the live dashboard.
-# Each numbered comment references the original source line. Continued commands
-# are explained as groups so annotations never interrupt shell continuation.
-#
-# Data structures
-#   coins and charts are parallel indexed Bash arrays. charts is a cache of
-#   rendered strings. Kraken returns a JSON object with a market-to-rows mapping.
-#   jq converts each row to [timestamp, open, high, low, close]. A chart row is
-#   a string formed by joining an array of cells. The grid is emitted row by row.
-#
-# Algorithm and cost per market
-#   For N received records and K displayed candles, sorting costs O(N log N).
-#   Price extrema take O(K) and rendering uses O(10 × K) cell evaluations.
-#   The JSON response occupies O(N) space. In watch mode the shell retains the
-#   last successful rendered chart for each requested coin.
+# Annotated study copy of the current tracker. This file is runnable.
+# Data structures: indexed Bash arrays hold one normalized OHLC array per market.
+# Each JSON row holds [timestamp, open, high, low, close].
+# Sorting N records takes O(N log N); drawing K candles over H rows takes O(H*K).
 # Terminal USD candlesticks from Kraken's public spot API.
-# L3: Shell option: report expansions of unset variables as errors.
+# L3: Enable nounset to detect missing variables early.
 set -u
-# L4: Pipeline status: a failed curl or jq makes the pipeline fail.
+# L4: Propagate unsuccessful pipeline stages.
 set -o pipefail
 
-# L6: Function declaration: help output can be called from the argument parser.
+# L6: Define a reusable help function. printf repeats its format for each argument.
 usage() {
-    # L7: Lines 7–12: printf repeats one format for each quoted help string. Each trailing backslash joins the next physical line.
     printf '%s\n' 'Usage: bash term-cryptocoin.sh [BTC ETH USDT BNB USDC XRP] [options]' \
         '  --interval MINUTES   1, 5, 15, 30, 60, 240, 1440, 10080, 21600 (default 30)' \
         '  --candles COUNT      1–720 (default 48, limited by terminal width)' \
-        '  --watch              Refresh every 60 seconds in an interactive terminal' \
+        '  --watch              Open an interactive dashboard (1–6 select, r refresh, q quit)' \
+        '  --refresh SECONDS    Refresh interval, 15–3600 (default 60)' \
+        '  --demo               Use deterministic synthetic candles (offline)' \
         '  --no-color           Disable red and green candle colors' \
         '  -h, --help           Show this help'
-# L13: End the help function.
 }
 
-# L15: Function declaration: centralize argument and setup errors.
+# L17: Centralize invalid argument errors and send diagnostics to stderr.
 fail() {
-    # L16: Quoted $* joins the arguments into one message. >&2 directs it to standard error.
     printf '%s\n' "$*" >&2
-    # L17: Exit the entire script with status 2 for usage errors.
     exit 2
-# L18: End the error function.
 }
 
-# L20: Scalar assignment: candle duration in minutes.
+# L22: Initialize scalar settings and flags.
 interval=30
-# L21: Scalar assignment: user limit on displayed candles.
 count=48
-# L22: Integer flag: zero means run once.
 watch=0
-# L23: Store a JSON boolean as shell text for jq.
+demo=0
+refresh=60
 color=false
-# L24: Test stdout for a terminal, require a usable TERM, and check NO_COLOR. The :- expansion supplies a default for unset or empty values.
 if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR:-} ]]; then
-    # L25: Enable color only when all three conditions hold.
     color=true
-# L26: End the terminal capability check.
 fi
-# L27: Initialize the indexed array that preserves requested coin order.
+# L31: An indexed Bash array stores selected tickers in input order.
 coins=()
-# L28: Loop while the positional argument count is nonzero.
+# L32: Loop over remaining positional arguments. Arithmetic zero is false.
 while (( $# )); do
-    # L29: Dispatch on the current argument with shell patterns.
+    # L33: Dispatch on positional arguments using shell pattern matching.
     case "$1" in
-        # L30: Accept either help spelling and exit successfully.
         -h|--help) usage; exit 0 ;;
-        # L31: This option consumes both a flag and a value.
         --interval)
-            # L32: Guard access to $2 under set -u. The right side of || runs only on failure.
             (( $# >= 2 )) || fail '--interval requires a value'
-            # L33: Validate the interval against a fixed set of supported values.
             case "$2" in
-                # L34: Alternation matches any supported duration. Assign the validated value.
                 1|5|15|30|60|240|1440|10080|21600) interval=$2 ;;
-                # L35: The wildcard catches every other duration.
                 *) fail 'Unsupported interval. See --help.' ;;
-            # L36: End the nested interval dispatch.
             esac
-            # L37: Consume one argument here. The common shift consumes the next one.
+            # L41: Discard the processed positional argument.
             shift ;;
-        # L38: This option also takes a value.
         --candles)
-            # L39: Reject a missing value before expanding it.
             (( $# >= 2 )) || fail '--candles requires a value'
-            # L40: Lines 40–41: require 1–3 digits with no leading zero before doing arithmetic. On failed validation, call fail.
             [[ $2 =~ ^[1-9][0-9]{0,2}$ ]] && (( $2 <= 720 )) ||
                 fail '--candles must be between 1 and 720'
-            # L42: Store the validated candle count.
             count=$2
-            # L43: Consume the extra argument and end this branch.
+            # L47: Discard the processed positional argument.
             shift ;;
-        # L44: Set the watch flag.
+        --refresh)
+            (( $# >= 2 )) || fail '--refresh requires a value'
+            [[ $2 =~ ^[1-9][0-9]{1,3}$ ]] && (( $2 >= 15 && $2 <= 3600 )) ||
+                fail '--refresh must be between 15 and 3600 seconds'
+            refresh=$2
+            # L53: Discard the processed positional argument.
+            shift ;;
         --watch) watch=1 ;;
-        # L45: Override automatic terminal color detection.
+        --demo) demo=1 ;;
         --no-color) color=false ;;
-        # L46: Append the matched symbol as one array element.
-        BTC|ETH|USDT|BNB|USDC|XRP) coins+=("$1") ;;
-        # L47: Reject unknown flags and symbols via a wildcard.
+        BTC|ETH|USDT|BNB|USDC|XRP)
+            # Keep one chart and one dashboard shortcut per requested symbol.
+            if [[ " ${coins[*]-} " != *" $1 "* ]]; then
+                coins+=("$1")
+            fi ;;
         *) fail "Unknown argument: $1. See --help." ;;
-    # L48: End argument dispatch.
     esac
-    # L49: Discard the processed argument by moving the next argument into $1.
+    # L64: Discard the processed positional argument.
     shift
-# L50: End the argument loop.
 done
 
-# L52: Look up curl through the shell. Redirect normal lookup output to /dev/null.
-command -v curl >/dev/null || fail 'curl is required'
-# L53: Require jq for JSON and decimal arithmetic.
+# L67: Live mode needs curl. Demo mode uses jq alone.
+if (( ! demo )); then
+    command -v curl >/dev/null || fail 'curl is required'
+fi
+# L70: Check the external dependency before starting.
 command -v jq >/dev/null || fail 'jq is required'
-# L54: Combine an arithmetic flag check with a negated terminal test on stdin and stdout.
 if (( watch )) && ! [[ -t 0 && -t 1 ]]; then
-    # L55: Report that watch mode needs a terminal for display and keyboard input.
     fail '--watch requires an interactive terminal'
-# L56: End the watch compatibility check.
 fi
-# L57: Inspect array index zero. The - expansion substitutes empty text for an unset element.
 if [[ -z ${coins[0]-} ]]; then
-    # L58: Populate the indexed array with all six defaults.
     coins=(BTC ETH USDT BNB USDC XRP)
-# L59: End default selection.
 fi
-# L60: Handle SIGINT from Ctrl+C with conventional exit status 130.
+# L77: Register a signal handler for orderly exit or redraw.
 trap 'exit 130' INT
-
-# L62: Function declaration: fetch and render one market.
-fetch_chart() {
-    # L63: Use local variables for function inputs and the API pair.
-    local coin=$1 limit=$2 pair
-    # L64: Translate the coin symbol into the Kraken pair name.
-    case "$coin" in
-        # L65: Kraken uses XBT for Bitcoin.
-        BTC) pair=XBTUSD ;;
-        # L66: Braces delimit the variable name before the literal USD suffix.
-        *) pair=${coin}USD ;;
-    # L67: End the symbol mapping.
+# A resize interrupts the timed read so cached candles can be redrawn immediately.
+resized=0
+# L80: Register a signal handler for orderly exit or redraw.
+trap 'resized=1' WINCH
+# The no-op subshell lets Bash refresh COLUMNS from the attached terminal.
+# L82: Update terminal dimensions after command execution.
+shopt -s checkwinsize
+glyphs=false
+if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
+    case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+        *UTF-8*|*utf8*) glyphs=true ;;
     esac
+fi
 
-    # L69: Lines 69–70: curl ignores its config file, fails on HTTP errors, suppresses progress, reports errors, and enforces timeouts. Quote the URL so & remains part of it.
-    # L71–72: jq reads the pipe. -e sets failure status and -r emits raw strings.
-    # --arg passes text and --argjson passes numeric and boolean values.
-    curl -q --fail --silent --show-error --connect-timeout 5 --max-time 15 \
-        "https://api.kraken.com/0/public/OHLC?pair=${pair}&interval=${interval}" |
-        jq -er --arg coin "$coin" --argjson limit "$limit" --argjson interval "$interval" \
-            --argjson color "$color" '
-            # L73: jq helper: map a price to a chart row.
-            def row($price; $high; $span):
-                # L74: Invert and scale prices into rows 0–9, rounding to the nearest row. A zero span uses row 5 to avoid division by zero.
-                if $span == 0 then 5 else (($high - $price) / $span * 9 | round) end;
-            # Apply direction color to each visible cell so it never spills into the axis.
-            # L76: jq helper: decorate the current cell according to candle direction.
-            def paint($open; $close):
-                # L77: Return the cell unchanged for disabled color, blank cells, or equal open and close.
-                if ($color | not) or . == " " or $open == $close then .
-                # L78: Wrap rising cells in ANSI green followed by a reset.
-                elif $close > $open then "\u001b[32m" + . + "\u001b[0m"
-                # L79: Wrap falling cells in ANSI red followed by a reset. End the helper.
-                else "\u001b[31m" + . + "\u001b[0m" end;
-            # L80: jq helper: format a price label.
-            def axis:
-                # L81: Convert to text, pad on the left, and retain at least 14 characters or the entire number if longer.
-                tostring | ("              " + .)[-([length, 14] | max):];
-
-            # L83: Check that the response object contains an error array.
-            if (.error | type) != "array" then error("invalid Kraken response")
-            # L84: Convert a nonempty provider error array into a jq failure.
-            elif (.error | length) > 0 then error(.error | join(", "))
-            # L85: Remove the pagination cursor from the result object and select the first market array.
-            else .result | del(.last) | to_entries | .[0].value
-            # L86: End response dispatch.
-            end
-            # L87: Fail on missing, invalid, or empty candle data.
-            | if type != "array" or length == 0 then error("no candles returned") else . end
-            # L88: Sort the array by timestamp and keep only the newest requested records.
-            | sort_by(.[0]) | .[-$limit:]
-            # L89: Map each record to its first five fields and convert them to numbers.
-            | map(.[0:5] | map(tonumber)
-                # L90: Destructure the record into timestamp and four OHLC fields.
-                | . as [$t, $o, $h, $l, $c]
-                # L91: Lines 91–92: require five fields, a nonnegative low, and a high/low range enclosing both open and close.
-                | if length != 5 or $l < 0 or $l > ([$o, $c] | min)
-                    or $h < ([$o, $c] | max) then error("invalid candle") else . end)
-            # L93: Bind the processed array for repeated traversal without replacing the current input.
-            | . as $candles
-            # L94: Reduce the high field across the visible candle array with max.
-            | (map(.[2]) | max) as $high
-            # L95: Reduce the low field across the same array with min.
-            | (map(.[3]) | min) as $low
-            # L96: Compute the price span shared by all plotted cells.
-            | ($high - $low) as $span
-            # L97: Take the final sorted record for the header.
-            | last as [$t, $o, $h, $l, $c]
-            # L98: Emit the title, then use the comma generator to emit additional lines from the same input.
-            | "\($coin)/USD  \($interval)m candles  Kraken",
-              # L99: Format the final timestamp as UTC and label this candle as in progress.
-              "Latest candle opened \($t | strftime("%Y-%m-%d %H:%M UTC")) (in progress)",
-              # L100: Interpolate the final open, high, low, and close.
-              "O \($o)  H \($h)  L \($l)  C \($c)",
-              # L101: Outer rendering loop: generate ten row indices.
-              (range(0; 10) as $y |
-                # L102: Interpolate the price at the row, round to eight decimal places, and add the price-axis separator.
-                ($high - $span * $y / 9 | . * 1e8 | round / 1e8 | axis) + " |" +
-                # L103: Inner rendering loop: produce one cell for each candle. $_ binds the unused timestamp.
-                ($candles | map(. as [$_, $open, $top, $bottom, $close]
-                  # L104: Project the open to a row coordinate.
-                  | row($open; $high; $span) as $a
-                  # L105: Project the close to a row coordinate.
-                  | row($close; $high; $span) as $b
-                  # L106: Check whether the current row lies between the two body endpoints, inclusive.
-                  | if $y >= ([$a, $b] | min) and $y <= ([$a, $b] | max) then
-                        # L107: Choose the body glyph by comparing open with close.
-                        if $open < $close then "+" elif $open > $close then "-" else "=" end
-                    # L108: If outside the body, draw a wick for rows between high and low.
-                    elif $y >= row($top; $high; $span) and $y <= row($bottom; $high; $span) then "|"
-                    # L109: Use a space outside the candle, color the cell, and join all cells into a row.
-                    else " " end | paint($open; $close)) | join("")))
-            # End the jq program. The next line closes the Bash string.
-        '
-# L111: End fetch_chart. The pipeline status is the function status.
+# Demo mode exercises the same validation and rendering pipeline as live data.
+# L91: Generate deterministic synthetic OHLC data in the provider schema.
+demo_response() {
+    jq -nc --arg coin "$1" --argjson interval "$interval" '
+      ({"BTC":95000,"ETH":3400,"USDT":1,"BNB":680,"USDC":1,"XRP":2.1}[$coin]) as $base
+      | (if $coin == "USDT" or $coin == "USDC" then 0.0004 else 0.026 end) as $scale
+      | def price($i): $base * (1 + $scale * ($i / 110 + (($i * 0.26 + ($base % 5)) | sin) * 0.45 + (($i * 1.73) | sin) * 0.18));
+      {error:[],result:{DEMO:[range(0;120) as $i |
+          price($i) as $o | price($i+1) as $c |
+          [1760000400 + $i * $interval * 60,
+           $o, ([$o,$c]|max) + $base*$scale*0.08,
+           ([$o,$c]|min) - $base*$scale*0.07,$c]]}}
+    '
 }
 
-# L113: Initialize the indexed chart cache. Each index corresponds to the same index in coins.
-charts=()
-# L114: Start an indefinite loop. The : builtin always succeeds, and run-once mode exits below.
-while :; do
-    # L115: Read COLUMNS or default to 80.
-    width=${COLUMNS:-80}
-    # Bash tracks COLUMNS for interactive shells. Use an 80-column fallback.
-    # L117: Validate the width before passing it to arithmetic expansion.
-    [[ $width =~ ^[1-9][0-9]{0,5}$ ]] || width=80
-    # L118: Reserve columns for axis and spacing, with a minimum of one candle.
-    limit=$((width > 18 ? width - 18 : 1))
-    # L119: Cap the width-derived limit at the requested count.
-    (( limit > count )) && limit=$count
-    # L120: Reset the per-refresh failure flag.
-    status=0
-    # L121: Initialize the string buffer for all coin output.
-    output=
-    # L122: Iterate through the array indices so cached charts can use the same keys.
-    for i in "${!coins[@]}"; do
-        # L123: Read the symbol at the current array index.
-        coin=${coins[$i]}
-        # L124: Capture stdout and stderr, then branch on the function exit status.
-        if chart=$(fetch_chart "$coin" "$limit" 2>&1); then
-            # L125: Cache the successful render for later refreshes.
-            charts[$i]=$chart
-            # L126: Append the current chart to the display buffer.
-            output+="$chart"
-        # L127: Handle a failed fetch or render.
-        else
-            # L128: Remember that this refresh had at least one failure.
-            status=1
-            # L129: Append the error and its coin to the display buffer.
-            output+="$coin/USD: fetch failed ($chart)"
-            # L130: Check whether a previous chart exists at this index.
-            if [[ -n ${charts[$i]-} ]]; then
-                # L131: Append a stale-data label and cached chart. ANSI-C quoting interprets newline escapes.
-                output+=$'\nShowing last successful fetch\n'"${charts[$i]}"
-            # L132: End cache lookup.
-            fi
-        # L133: End the success/failure branch.
-        fi
-        # L134: Separate coin sections with two newlines.
-        output+=$'\n\n'
-    # L135: End per-coin iteration.
-    done
-    # L136: Clear the screen only in watch mode with a non-dumb terminal.
-    if (( watch )) && [[ ${TERM-} != dumb ]]; then
-        # L137: ANSI controls erase the display and move the cursor home.
-        printf '\033[2J\033[H'
-    # L138: End the screen-clear block.
+# L104: Fetch one market and validate the response before caching it.
+fetch_candles() {
+    # L105: Capture positional inputs as function-local variables.
+    local coin=$1 pair response
+    # L106: Map the user ticker to an exchange symbol.
+    case "$coin" in
+        BTC) pair=XBTUSD ;;
+        *) pair=${coin}USD ;;
+    esac
+
+    # Keep transport failures separate from JSON parsing failures.
+    if (( demo )); then
+        response=$(demo_response "$coin") || return
+    else
+        response=$(curl -q --fail --silent --show-error --connect-timeout 5 --max-time 15 \
+        --max-filesize 1048576 \
+        "https://api.kraken.com/0/public/OHLC?pair=${pair}&interval=${interval}") || return
     fi
-    # L139: Print the legend and buffered output. Pass the buffer as data to a fixed format string.
-    printf 'Up: +   Down: -   Flat: =   Wick: |\n\n%s' "$output"
-    # L140: Exit with the refresh status in one-shot mode.
-    (( watch )) || exit "$status"
-    # L141: Print the refresh delay and quit control.
-    printf 'Refreshing in 60s. Press q to quit.\n'
-    # A timed Bash read keeps watch mode free of external timer commands.
-    # L143: Reset Bash’s built-in elapsed-seconds counter.
-    SECONDS=0
-    # L144: Continue reading keys until the time budget expires.
-    while (( SECONDS < 60 )); do
-        # L145: Reset the key buffer.
-        key=
-        # L146: Read one silent, raw character with the remaining timeout. Empty IFS prevents trimming and a failed read ends the wait.
-        IFS= read -rsn1 -t "$((60 - SECONDS))" key || break
-        # L147: Exit successfully on either q or Q.
-        [[ $key == q || $key == Q ]] && exit 0
-    # L148: End the keyboard wait loop.
+    # Bound even responses from older curl builds that do not enforce streaming size limits.
+    if (( ${#response} > 1048576 )); then
+        printf 'Response exceeds 1 MiB\n' >&2
+        return 1
+    fi
+    # Cache normalized JSON rather than terminal escape sequences or sized charts.
+    # L125: Parse exactly one JSON document, emit compact output, and propagate errors.
+    jq -ecs '
+            # Slurp lets us reject empty input or multiple JSON documents.
+            if length != 1 or (.[0] | type) != "object"
+            then error("expected one Kraken response object") else .[0] end
+            | if (.error | type) != "array" then error("invalid Kraken response")
+            elif (.error | length) > 0 then error(.error | join(", "))
+            else .result | if type != "object" then error("invalid market result") else . end | del(.last) | to_entries
+                | if length != 1 then error("expected one Kraken market")
+                  else .[0].value end
+            end
+            | if type != "array" or length == 0 then error("no candles returned") else . end
+            | map(if type != "array" or length < 5 then error("invalid candle row") else . end | .[0:5] | map(tonumber)
+                | . as [$t, $o, $h, $l, $c]
+                | if length != 5 or any(.[]; isnan or isinfinite)
+                    or $t < 0 or $t > 253402300799 or ($t | floor) != $t or $l <= 0 or $l > ([$o, $c] | min)
+                    or $h < ([$o, $c] | max) then error("invalid candle") else . end)
+            # Sort numeric timestamps, resolve duplicates, and then crop.
+            # A duplicate timestamp can contain a revised close. Keep the last received row.
+            # L143: Sort numeric timestamps and retain the latest occurrence per timestamp.
+            | group_by(.[0]) | map(last)
+        ' <<< "$response"
+}
+
+# L147: Render the visible slice of normalized candle data.
+render_chart() {
+    local coin=$1 response=$2
+    jq -er --arg coin "$coin" --argjson limit "$limit" --argjson interval "$interval" \
+        --argjson color "$color" --argjson glyphs "$glyphs" \
+        --argjson height "$height" --argjson demo "$demo" '
+            # L152: Linear normalization maps prices to terminal rows, with a flat-range fallback.
+            def row($price; $high; $span):
+                if $span == 0 then ($height / 2 | floor) else (($high - $price) / $span * ($height - 1) | round) end;
+            # Apply direction color to each visible cell so it never spills into the axis.
+            # L155: Apply ANSI SGR colors to rising and falling marks.
+            def paint($open; $close):
+                if ($color | not) or . == "  " or $open == $close then .
+                elif $close > $open then "\u001b[32m" + . + "\u001b[0m"
+                else "\u001b[31m" + . + "\u001b[0m" end;
+            # L159: Choose display precision according to price magnitude.
+            def price:
+                (if . < 10 then 1e8 elif . < 1000 then 1e4 else 100 end) as $precision
+                | if . >= (1 / $precision) and . < 1000000000000
+                  then (. * $precision | round / $precision | tostring)
+                  else tostring end;
+            # L164: Right-align price labels within a fixed-width column.
+            def axis:
+                # Keep the grid aligned and avoid overflowing when scaling large prices.
+                price | if length > 14
+                  then if contains("e") then split("e") | .[0][0:7] + "e" + .[1]
+                       else .[0:14] | rtrimstr(".") end
+                  else . end
+                | ("              " + .)[-14:];
+
+            # L172: Take the latest visible candles and compute extrema for the shared scale.
+            .[-$limit:] | . as $candles
+            | (map(.[2]) | max) as $high
+            | (map(.[3]) | min) as $low
+            | ($high - $low) as $span
+            | last as [$t, $o, $h, $l, $c]
+            | " \($coin)/USD   |   \($interval)m candles   |   \($candles | length) shown",
+              " Last $\($c | price)   " +
+              (if $o == 0 then "Change n/a" else
+                (($c / $o - 1) * 10000) as $change |
+                if ($change | isnan or isinfinite) then "Change n/a"
+                else ($change | round / 100) as $pct |
+                    "Candle change " + (if $pct >= 0 then "+" else "" end) + ($pct | tostring) + "%"
+                end
+              end),
+              " Open \($o | price)    High \($h | price)    Low \($l | price)",
+              " Candle opened \($t | strftime("%Y-%m-%d %H:%M UTC"))" +
+                (if $demo == 1 then "  [sample]" else "  [in progress]" end),
+              "",
+              # L190: The outer generator emits rows; map emits one cell per candle.
+              (range(0; $height) as $y |
+                # Leave a column of space between candle bodies.
+                ($low + $span * (1 - $y / ($height - 1)) | axis) + " | " +
+                ($candles | map(. as [$_, $open, $top, $bottom, $close]
+                  | row($open; $high; $span) as $a
+                  | row($close; $high; $span) as $b
+                  | if $y >= ([$a, $b] | min) and $y <= ([$a, $b] | max) then
+                        if $open == $close then "=="
+                        elif $glyphs and $color then
+                            if $open < $close then "██" else "▓▓" end
+                        elif $open < $close then "++" else "--" end
+                    elif $y >= row($top; $high; $span) and $y <= row($bottom; $high; $span) then (if $glyphs and $color then "│ " else "| " end)
+                    else "  " end | paint($open; $close)) | join(" "))),
+              (if $height == 0 then empty else "               +" + ("-" * (($candles | length) * 3)) end),
+              (" From " + ($candles[0][0] | strftime("%m-%d %H:%M")) +
+               " to " + ($t | strftime("%m-%d %H:%M UTC")))
+        ' <<< "$response"
+}
+
+# L209: Calculate visible dimensions from the terminal width and height.
+chart_limit() {
+    local width=${COLUMNS:-80} rows=${LINES:-24}
+    [[ $rows =~ ^[1-9][0-9]{0,3}$ ]] || rows=24
+    # L212: Arithmetic expansion chooses a height for the selected display mode.
+    height=$((watch ? rows - 16 : 10))
+    (( height < 4 )) && height=0
+    (( height > 26 )) && height=26
+    [[ $width =~ ^[1-9][0-9]{0,5}$ ]] || width=80
+    # L216: Reserve axis columns and allocate space for each candle.
+    limit=$((width > 18 ? (width - 18) / 3 : 1))
+    (( limit < 1 )) && limit=1
+    (( limit > count )) && limit=$count
+    # A very small terminal uses a compact quote view until resized.
+    if (( width < 45 )); then height=0; fi
+    return 0
+}
+
+# Each market has an independent validated data cache and last fetch time.
+# L225: Manage independent cache entries and refresh deadlines by market.
+refresh_chart() {
+    local index=$1 force=${2:-0} response
+    local coin=${coins[$index]}
+    local attempted=${attempted_at[$index]:--3600}
+    # L229: Fetch only when explicitly requested or the configured refresh expires.
+    if (( force || SECONDS - attempted >= refresh )); then
+        # L230: Command substitution captures output; branch on the exit status.
+        if response=$(fetch_candles "$coin" 2>&1); then
+            # L231: Save normalized JSON so it can be rendered at another terminal size.
+            candles[$index]=$response
+            # L232: Use the Bash elapsed-seconds counter to track data age.
+            fetched_at[$index]=$SECONDS
+            errors[$index]=''
+        else
+            # Strip control bytes from provider diagnostics before displaying them.
+            local LC_ALL=C
+            response=${response//[^[:print:]]/ }
+            errors[$index]=${response:0:120}
+            [[ -n ${errors[$index]} ]] || errors[$index]="Empty transport failure"
+        fi
+        # Schedule from completion, including slow or failed requests.
+        # L242: Schedule retries from completion, including failed requests.
+        attempted_at[$index]=$SECONDS
+    fi
+    section=''
+    data_status='Quote unavailable'
+    # L246: Use a default expansion for a potentially unset array element.
+    if [[ -n ${candles[$index]-} ]]; then
+        # L247: Render cached data using the current dimensions.
+        if ! section=$(render_chart "$coin" "${candles[$index]}" 2>&1); then
+            section="$coin/USD | Unable to render chart"
+            data_status="Rendering failed"
+            return 1
+        fi
+        data_status="Updated $((SECONDS - fetched_at[$index]))s ago"
+    fi
+    # L254: Report failed refresh while retaining and labeling cached data.
+    if [[ -n ${errors[$index]-} ]]; then
+        # L255: Use a default expansion for a potentially unset array element.
+        if [[ -n ${candles[$index]-} ]]; then
+            data_status="STALE / last successful fetch $((SECONDS - fetched_at[$index]))s ago"
+        else
+            data_status="UNAVAILABLE / fetch failed"
+        fi
+        section="$coin/USD | ${errors[$index]}"$'\n'"${section}"
+        return 1
+    fi
+    return 0
+}
+
+# L266: Parallel arrays hold normalized data, timestamps and errors.
+candles=()
+fetched_at=()
+attempted_at=()
+errors=()
+# L270: One-shot mode processes requested markets and reports aggregate status.
+if (( ! watch )); then
+    chart_limit
+    status=0
+    if [[ $glyphs == true && $color == true ]]; then
+        printf '█ Rising   ▓ Falling   = Flat\n\n'
+    else
+        printf 'Up: +   Down: -   Flat: =   Wick: |\n\n'
+    fi
+    # L278: Expand array indices to preserve cache alignment.
+    for i in "${!coins[@]}"; do
+        refresh_chart "$i" 1 || status=1
+        if (( demo )); then printf " [OFFLINE DEMO]\n"; fi
+        printf '%s\n\n' "$section"
     done
-# L149: Begin the next refresh by returning to the top of the outer loop.
+    exit "$status"
+fi
+
+# Watch one market at a time to fit a typical terminal and reduce API traffic.
+selected=0
+force=0
+# L289: Run the dashboard event loop until quit or EOF.
+while :; do
+    # L290: A no-op subshell allows Bash to update terminal dimensions.
+    (:)
+    resized=0
+    chart_limit
+    # L293: Fetch or reuse the selected market and draw its chart.
+    refresh_chart "$selected" "$force"
+    force=0
+    if [[ ${TERM:-dumb} != dumb ]]; then
+        printf '\033[2J\033[H'
+    fi
+    if [[ $color == true ]]; then printf '\033[1;36m'; fi
+    printf ' TERM-CRYPTOCOIN  /  MARKET DASHBOARD'
+    if [[ $color == true ]]; then printf '\033[0m'; fi
+    if (( demo )); then printf '   [OFFLINE DEMO]\n'; else printf '   [KRAKEN SPOT]\n'; fi
+    printf '\n ' 
+    # L303: Expand array indices to preserve cache alignment.
+    for i in "${!coins[@]}"; do
+        if (( i == selected )); then
+            if [[ $color == true ]]; then printf '\033[1;30;46m'; fi
+            printf '[%d %s]' "$((i + 1))" "${coins[$i]}"
+            if [[ $color == true ]]; then printf '\033[0m'; fi
+            printf ' '
+        else
+            printf ' %d %s  ' "$((i + 1))" "${coins[$i]}"
+        fi
+    done
+    printf '\n %s\n\n%s\n\n' "$data_status" "$section"
+    if [[ $glyphs == true && $color == true ]]; then
+        printf '█ Rising   ▓ Falling   = Flat\n'
+    else
+        printf '+ rising   - falling   = flat   | wick\n'
+    fi
+    printf ' 1-%d select | R refresh | Q quit | %ss auto\n' "${#coins[@]}" "$refresh"
+    # L320: Calculate a deadline without resetting the elapsed clock.
+    deadline=$((attempted_at[$selected] + refresh))
+    # L321: Wait for keyboard commands or the next refresh.
+    while (( SECONDS < deadline )); do
+        key=
+        # Bash may defer WINCH until read finishes. Poll once per second,
+        # without requesting the API, so resizing works on those terminals too.
+        # L325: Read a single silent raw character, with a timeout.
+        IFS= read -rsn1 -t 1 key
+        read_status=$?
+        # L327: Redraw for a resize without forcing a network request.
+        if (( resized )); then break; fi
+        (( read_status > 128 )) && continue
+        (( read_status != 0 )) && exit 0
+        # L330: Map keyboard input to navigation, refresh and quit.
+        case "$key" in
+            q|Q) exit 0 ;;
+            r|R) force=1; break ;;
+            [1-6])
+                if (( key <= ${#coins[@]} )); then
+                    selected=$((key - 1))
+                    break
+                fi ;;
+        esac
+    done
 done

@@ -44,13 +44,16 @@ def parse_candles(payload):
         if (
             not isinstance(entry, list)
             or len(entry) != 5
-            or any(type(value) not in (int, float) or not math.isfinite(value)
+            or any(type(value) not in (int, float) or abs(value) > 1e308 or not math.isfinite(value)
                    for value in entry)
         ):
             raise ValueError("CoinGecko returned a malformed candle")
         timestamp, opening, high, low, close = entry
         if not 0 <= low <= min(opening, close) <= max(opening, close) <= high:
             raise ValueError("CoinGecko returned inconsistent OHLC prices")
+        # Reject negative or out-of-range timestamps consistently across platforms.
+        if not 0 <= timestamp <= 253402300799999:
+            raise ValueError("CoinGecko returned an out-of-range timestamp")
         timestamp = datetime.fromtimestamp(timestamp / 1000, timezone.utc)
         candles[timestamp] = Candle(timestamp, opening, high, low, close)
     return [candles[timestamp] for timestamp in sorted(candles)]
@@ -135,15 +138,15 @@ def main():
                         help="lookback window (default: 1)")
     parser.add_argument("--watch", action="store_true", help="refresh until Ctrl+C")
     parser.add_argument("--refresh", type=int, default=120,
-                        help="seconds between watch refreshes (minimum 60, default 120)")
+                        help="seconds between watch refreshes (60–86400, default 120)")
     parser.add_argument("--no-color", action="store_true", help="disable ANSI colors")
     args = parser.parse_intermixed_args()
     symbols = list(dict.fromkeys(args.coins or COINS))
     for symbol in symbols:
         if symbol not in COINS:
             parser.error(f"unknown coin {symbol}. Choose from {', '.join(COINS)}")
-    if args.refresh < 60:
-        parser.error("--refresh must be at least 60 seconds")
+    if not 60 <= args.refresh <= 86400:
+        parser.error("--refresh must be between 60 and 86400 seconds")
 
     interactive = sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
     # Older Windows consoles may display ANSI escapes as text.
@@ -163,7 +166,7 @@ def main():
             else:
                 try:
                     cache[symbol] = fetch_candles(symbol, args.days, key)
-                except (OSError, ValueError, OverflowError, HTTPException) as error:
+                except (OSError, ValueError, OverflowError, RecursionError, HTTPException) as error:
                     error_message = describe_error(error)
                     rate_limited = isinstance(error, HTTPError) and error.code == 429
             if error_message:
@@ -183,6 +186,7 @@ def main():
             return int(failed)
         delay = max(args.refresh, 120) if rate_limited else args.refresh
         print(f"Next refresh in {delay}s. Ctrl+C to exit.", flush=True)
+        # Avoid overflowing the platform sleep timer with extreme CLI values.
         time.sleep(delay)
 
 

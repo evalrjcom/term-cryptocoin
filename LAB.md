@@ -161,7 +161,7 @@ jq -n '
 
 **Checkpoint:** Expect `[0, 5, 9, 5]`. Terminal rows increase downward, so the highest price maps to row zero. A flat price range maps to the middle and avoids division by zero.
 
-Open `term-cryptocoin.sh` and locate `fetch_chart`. Trace how the renderer loops over ten rows and draws a body mark before testing whether the cell belongs to the wick. Then run `bash term-cryptocoin.sh BTC ETH --interval 60 --candles 12 --watch` in an interactive terminal. Find the timed `read` in the Bash loop and press **q** to exit.
+Open `term-cryptocoin.sh` and locate `render_chart`. Trace how the renderer loops over the configured chart height and draws a body mark before testing whether the cell belongs to the wick. Then run `bash term-cryptocoin.sh BTC ETH --interval 60 --candles 12 --watch` in an interactive terminal. Find the timed `read` in the Bash loop and press **q** to exit.
 
 ## Practice and review
 
